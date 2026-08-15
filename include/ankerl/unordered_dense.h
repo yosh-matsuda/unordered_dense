@@ -58,6 +58,19 @@
 #    define ANKERL_UNORDERED_DENSE_PACK(decl) __pragma(pack(push, 1)) decl __pragma(pack(pop))
 #endif
 
+// Brings a bucket into cache without waiting for it. See table::prefetch().
+#if defined(__GNUC__) || defined(__clang__)
+// NOLINTNEXTLINE(cppcoreguidelines-macro-usage)
+#    define ANKERL_UNORDERED_DENSE_PREFETCH(addr) __builtin_prefetch(addr, 0, 3)
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+#    include <intrin.h>
+// NOLINTNEXTLINE(cppcoreguidelines-macro-usage)
+#    define ANKERL_UNORDERED_DENSE_PREFETCH(addr) _mm_prefetch(reinterpret_cast<char const*>(addr), _MM_HINT_T0)
+#else
+// NOLINTNEXTLINE(cppcoreguidelines-macro-usage)
+#    define ANKERL_UNORDERED_DENSE_PREFETCH(addr) (static_cast<void>(addr))
+#endif
+
 // exceptions
 #if defined(__cpp_exceptions) || defined(__EXCEPTIONS) || defined(_CPPUNWIND)
 #    define ANKERL_UNORDERED_DENSE_HAS_EXCEPTIONS() 1 // NOLINT(cppcoreguidelines-macro-usage)
@@ -2583,6 +2596,36 @@ public:
     [[nodiscard]] auto hash_for(Key const& key) const -> precomputed_hash {
         return {mixed_hash(key)};
     }
+    // Starts the memory fetch for the first bucket a probe for key touches, and returns without
+    // waiting for it. The bucket array of a large table does not stay in cache, so the first probe
+    // of a lookup or an insertion is a cache miss that the rest of the operation waits on. Code
+    // that knows the keys it is about to use -- inserting a batch, or walking one container to
+    // look each element up in another -- can issue that fetch some iterations ahead and let the
+    // miss overlap with the work in between.
+    //
+    // Only the first bucket is fetched. A probe that walks on from there pays for what it walks
+    // to, which for a table under its load factor is usually nothing.
+    //
+    // It is a hint and nothing else: it reads no memory the caller can observe, changes nothing,
+    // and prefetching a key that is never used costs only the fetch. Prefetching into a table
+    // that is then modified is equally harmless -- the bucket may no longer be the right one, and
+    // the lookup that follows simply probes as it would have.
+    void prefetch(Key const& key) const {
+        prefetch(hash_for(key));
+    }
+
+    template <class K, class H = Hash, class KE = KeyEqual, std::enable_if_t<is_transparent_v<H, KE>, bool> = true>
+    void prefetch(K const& key) const {
+        prefetch(hash_for(key));
+    }
+
+    void prefetch(precomputed_hash ph) const {
+        if (empty()) {
+            return;
+        }
+        ANKERL_UNORDERED_DENSE_PREFETCH(&at(m_buckets, bucket_idx_from_hash(ph.m_mixed_hash)));
+    }
+
 
     template <class K, class H = Hash, class KE = KeyEqual, std::enable_if_t<is_transparent_v<H, KE>, bool> = true>
     [[nodiscard]] auto hash_for(K const& key) const -> precomputed_hash {
