@@ -1310,7 +1310,7 @@ private:
             m_shifts = initial_shifts;
         } else {
             if constexpr (IsSegmented || !std::is_same_v<BucketContainer, default_container_t>) {
-                allocate_buckets_from_shift(other.m_shifts);
+                static_cast<void>(allocate_buckets_from_shift(other.m_shifts));
                 for (auto i = 0UL; i < bucket_count(); ++i) {
                     at(m_buckets, i) = at(other.m_buckets, i);
                 }
@@ -1429,7 +1429,17 @@ private:
     // Takes the shift rather than reading m_shifts, so that nothing describing the bucket array is
     // written until an array of that size exists. Callers used to assign m_shifts and then
     // allocate, which left a gap for a failed allocation to stop in.
-    void allocate_buckets_from_shift(std::uint8_t shifts) {
+    // Returns whether the array it leaves behind is already all zero bytes. The default container
+    // path always is: it builds a fresh vector and value initialises every bucket in it. Callers
+    // use that to skip zeroing an array that has just been zeroed, which for a table of millions of
+    // elements is a redundant pass over hundreds of megabytes -- and, for memory the OS has only
+    // just handed over, is what forces every page of it to be faulted in ahead of the fill that
+    // was going to touch them anyway.
+    //
+    // The in place paths return false: growing keeps the buckets that were already there, and
+    // shrinking keeps the ones below the new size, so neither leaves the array zero.
+    auto allocate_buckets_from_shift(std::uint8_t shifts) -> bool {
+        auto zeroed = false;
         auto num_buckets = calc_num_buckets(shifts);
         if constexpr (IsSegmented || !std::is_same_v<BucketContainer, default_container_t>) {
             if (num_buckets < m_buckets.size()) {
@@ -1459,6 +1469,7 @@ private:
             auto fresh = bucket_container_type(m_buckets.get_allocator());
             fresh.resize(num_buckets);
             m_buckets = std::move(fresh);
+            zeroed = true;
         }
         // All three commit here, together, and only once the array they describe exists. They have
         // to move as one: do_find indexes its first probe with hash >> m_shifts and does not mask,
@@ -1468,6 +1479,7 @@ private:
         // buckets intact and consistent rather than unusable.
         m_shifts = shifts;
         describe_buckets(num_buckets);
+        return zeroed;
     }
 
     // The two values derived from the bucket array's size. Only ever called once the array of that
@@ -1492,8 +1504,9 @@ private:
     void allocate_buckets_if_none() {
         if (ANKERL_UNORDERED_DENSE_UNLIKELY(0 == bucket_count()))
             ANKERL_UNORDERED_DENSE_UNLIKELY_ATTR {
-                allocate_buckets_from_shift(m_shifts);
-                clear_buckets();
+                if (!allocate_buckets_from_shift(m_shifts)) {
+                    clear_buckets();
+                }
             }
     }
 
@@ -1514,8 +1527,10 @@ private:
         }
     }
 
-    void clear_and_fill_buckets_from_values() {
-        clear_buckets();
+    void clear_and_fill_buckets_from_values(bool already_zeroed = false) {
+        if (!already_zeroed) {
+            clear_buckets();
+        }
         for (value_idx_type value_idx = 0, end_idx = static_cast<value_idx_type>(m_values.size()); value_idx < end_idx;
              ++value_idx) {
             auto const& key = get_key(m_values[value_idx]);
@@ -1538,17 +1553,18 @@ private:
         // and never will have one, so size() would count an element that find() cannot reach.
         // Taking it back out is what makes a failed insert have no effect, which is what the
         // unordered containers promise for inserting a single element.
+        auto zeroed = false;
         if constexpr (ANKERL_UNORDERED_DENSE_HAS_EXCEPTIONS()) {
             try {
-                allocate_buckets_from_shift(static_cast<std::uint8_t>(m_shifts - 1));
+                zeroed = allocate_buckets_from_shift(static_cast<std::uint8_t>(m_shifts - 1));
             } catch (...) {
                 m_values.pop_back();
                 throw;
             }
         } else {
-            allocate_buckets_from_shift(static_cast<std::uint8_t>(m_shifts - 1));
+            zeroed = allocate_buckets_from_shift(static_cast<std::uint8_t>(m_shifts - 1));
         }
-        clear_and_fill_buckets_from_values();
+        clear_and_fill_buckets_from_values(zeroed);
     }
 
     // Closes the hole that the erased value left in m_values, by moving the last value into it and repointing that
@@ -2061,10 +2077,13 @@ public:
                 on_error_too_many_elements();
             }
         auto shifts = calc_shifts_for_size(container.size());
+        auto zeroed = false;
         if (0 == bucket_count() || shifts < m_shifts || container.get_allocator() != m_values.get_allocator()) {
-            allocate_buckets_from_shift(shifts);
+            zeroed = allocate_buckets_from_shift(shifts);
         }
-        clear_buckets();
+        if (!zeroed) {
+            clear_buckets();
+        }
 
         m_values = std::move(container);
 
@@ -2691,9 +2710,9 @@ public:
         count = (std::min)(count, max_size());
         auto shifts = calc_shifts_for_size((std::max)(count, size()));
         if (shifts != m_shifts) {
-            allocate_buckets_from_shift(shifts);
+            auto const zeroed = allocate_buckets_from_shift(shifts);
             m_values.shrink_to_fit();
-            clear_and_fill_buckets_from_values();
+            clear_and_fill_buckets_from_values(zeroed);
         }
     }
 
@@ -2705,8 +2724,8 @@ public:
         }
         auto shifts = calc_shifts_for_size((std::max)(capa, size()));
         if (0 == bucket_count() || shifts < m_shifts) {
-            allocate_buckets_from_shift(shifts);
-            clear_and_fill_buckets_from_values();
+            auto const zeroed = allocate_buckets_from_shift(shifts);
+            clear_and_fill_buckets_from_values(zeroed);
         }
     }
 
