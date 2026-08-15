@@ -1679,9 +1679,8 @@ private:
     }
 
     template <typename K, typename... Args>
-    auto do_try_emplace(K&& key, Args&&... args) -> std::pair<iterator, bool> {
+    auto do_try_emplace_hashed(std::uint64_t hash, K&& key, Args&&... args) -> std::pair<iterator, bool> {
         allocate_buckets_if_none();
-        auto hash = mixed_hash(key);
         auto dist_and_fingerprint = dist_and_fingerprint_from_hash(hash);
         auto bucket_idx = bucket_idx_from_hash(hash);
 
@@ -1701,6 +1700,12 @@ private:
             dist_and_fingerprint = dist_inc(dist_and_fingerprint);
             bucket_idx = next(bucket_idx);
         }
+    }
+
+    template <typename K, typename... Args>
+    auto do_try_emplace(K&& key, Args&&... args) -> std::pair<iterator, bool> {
+        auto hash = mixed_hash(key);
+        return do_try_emplace_hashed(hash, std::forward<K>(key), std::forward<Args>(args)...);
     }
 
     template <typename K>
@@ -2596,6 +2601,31 @@ public:
     [[nodiscard]] auto hash_for(Key const& key) const -> precomputed_hash {
         return {mixed_hash(key)};
     }
+
+    // Inserts with the hashing already done, as hash_for() produced it.
+    //
+    // The lookup overloads above exist because hashing a key twice is wasted work; so is hashing it
+    // once to prefetch its bucket and again to insert it. This overload closes that gap: pass the
+    // hash of the key being inserted and it is hashed once for both.
+    //
+    // This is sharper than the lookup overloads and the reason upstream stops at those. A lookup
+    // handed the hash of a different key merely misses. An insertion handed one files the element
+    // under a probe chain it is not on, which loses it and lets a second copy of the same key in
+    // beside it -- and nothing reports it. The assert below catches that in a debug build; a
+    // release build trusts the caller. Use it only where the hash and the key are visibly produced
+    // together, and let everything else call the plain try_emplace.
+    //
+    // The hash survives the table growing, being what mixed_hash() returns rather than a bucket
+    // index; it does not survive the key changing.
+    template <typename K,
+              typename... Args,
+              typename Q = T,
+              std::enable_if_t<is_map_v<Q> && is_neither_convertible_v<K&&, iterator, const_iterator>, bool> = true>
+    auto try_emplace_hashed(precomputed_hash ph, K&& key, Args&&... args) -> std::pair<iterator, bool> {
+        assert(ph.m_mixed_hash == mixed_hash(key) && "try_emplace_hashed got a hash that is not this key's");
+        return do_try_emplace_hashed(ph.m_mixed_hash, std::forward<K>(key), std::forward<Args>(args)...);
+    }
+
     // Starts the memory fetch for the first bucket a probe for key touches, and returns without
     // waiting for it. The bucket array of a large table does not stay in cache, so the first probe
     // of a lookup or an insertion is a cache miss that the rest of the operation waits on. Code
@@ -2625,7 +2655,6 @@ public:
         }
         ANKERL_UNORDERED_DENSE_PREFETCH(&at(m_buckets, bucket_idx_from_hash(ph.m_mixed_hash)));
     }
-
 
     template <class K, class H = Hash, class KE = KeyEqual, std::enable_if_t<is_transparent_v<H, KE>, bool> = true>
     [[nodiscard]] auto hash_for(K const& key) const -> precomputed_hash {
