@@ -59,15 +59,15 @@ TEST_CASE_MAP("mutated_key_found_by_the_backfill_terminates", std::string, size_
     REQUIRE_THROWS_AS(map.erase(victim), std::logic_error);
 }
 
-// The smallest index there is: `initial_shifts` is 64 - 2, so four groups, and the bound fires after
-// four passes rather than after a long walk. It never reaches `delta == 0`, which is the edge the
+// The smallest index there is: `initial_shifts` is 64 - 1, so two groups, and the bound fires after
+// two passes rather than after a long walk. It never reaches `delta == 0`, which is the edge the
 // miss probe's own comment says is unreachable for the same reason.
 TEST_CASE_MAP("mutated_key_in_the_smallest_table_terminates", uint64_t, int) {
     auto map = map_t();
-    for (uint64_t i = 0; i < 3; ++i) {
+    for (uint64_t i = 0; i < 9; ++i) { // one more than a table holds without an index
         map.try_emplace(i * UINT64_C(0x9E3779B97F4A7C15), static_cast<int>(i));
     }
-    REQUIRE(map.bucket_count() == 64U); // four groups of sixteen
+    REQUIRE(map.bucket_count() == 32U); // two groups of sixteen
     auto it = map.begin();
     it->first = ~it->first;
     REQUIRE_THROWS_AS(map.erase(it), std::logic_error);

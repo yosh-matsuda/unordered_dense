@@ -113,6 +113,10 @@ TEST_CASE("the_first_insert_allocates_the_buckets") {
     SUBCASE("operator[]") {
         auto map = tracked<counting_map>(counts);
         map[1] = 2;
+        REQUIRE(map.bucket_count() == 0); // the values are enough for a few entries
+        for (int k = 2; k < 10; ++k) {
+            map[k] = k + 1;
+        }
         REQUIRE(map.bucket_count() > 0);
         REQUIRE(map[1] == 2);
         REQUIRE(counts.allocations >= 2); // values and buckets
@@ -164,6 +168,9 @@ TEST_CASE("the_first_insert_allocates_the_buckets") {
         source.emplace_back(1, 2);
         map.insert(source.begin(), source.begin());
         REQUIRE(map.bucket_count() == 0);
+        for (int k = 2; k < 10; ++k) {
+            source.emplace_back(k, k);
+        }
         map.insert(source.begin(), source.end());
         REQUIRE(map.bucket_count() != 0);
     }
@@ -198,7 +205,9 @@ TEST_CASE("the_first_insert_allocates_the_buckets") {
 
     SUBCASE("segmented map") {
         auto map = tracked<counting_segmented_map>(counts);
-        map[1] = 2;
+        for (int k = 1; k < 10; ++k) {
+            map[k] = k + 1;
+        }
         REQUIRE(map.bucket_count() > 0);
         REQUIRE(map[1] == 2);
     }
@@ -436,7 +445,9 @@ TEST_CASE_MAP("rehash_on_an_empty_table_allocates_nothing_and_reserve_allocates"
     REQUIRE(map.bucket_count() == 0); // still nothing: an empty map has nothing to index
 
     map.reserve(0);
-    REQUIRE(map.bucket_count() > 0); // but reserve() is a request for room, even for none of it
+    REQUIRE(map.bucket_count() == 0); // nor does room for a few need one
+    map.reserve(9);
+    REQUIRE(map.bucket_count() > 0); // but reserve() is a request for room, and this many need an index
 
     auto fresh = map_t();
     fresh.rehash(100);
@@ -463,7 +474,11 @@ TEST_CASE_MAP("copying_an_emptied_table_starts_from_the_smallest_array", uint64_
     REQUIRE(target.bucket_count() == 0);
 
     target[7] = 7;
-    REQUIRE(target.bucket_count() == 64); // the smallest array, not the source's or the target's old one
+    REQUIRE(target.bucket_count() == 0);
+    for (uint64_t i = 8; i < 16; ++i) {
+        target[i] = i;
+    }
+    REQUIRE(target.bucket_count() == 32); // the smallest array, not the source's or the target's old one
 }
 
 // A table without a bucket array reads a shared sentinel index (#329), so that a lookup needs no test

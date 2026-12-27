@@ -24,8 +24,12 @@ TEST_CASE("group_bucket_count_is_in_slots") {
     auto map = map_t();
     REQUIRE(map.bucket_count() == 0U);
     map["a"] = 1;
-    // the smallest array: four groups
-    REQUIRE(map.bucket_count() == 64U);
+    REQUIRE(map.bucket_count() == 0U);
+    for (size_t i = 0; i < 8; ++i) {
+        map[std::to_string(i)] = i;
+    }
+    // the smallest array: two groups
+    REQUIRE(map.bucket_count() == 32U);
     REQUIRE(map.bucket_count() % 16U == 0U);
     map.reserve(1000);
     REQUIRE(map.bucket_count() >= 1000U / map.max_load_factor());
@@ -263,12 +267,12 @@ using u64_map = ankerl::unordered_dense::map<uint64_t,
 // reserve() and which a mutation sweep on 2026-09-10 found nothing noticed.
 //
 // So this checks both sides: the count is enough, and half of it would not have been. The listed
-// sizes are the exact boundaries at a load factor of 0.8 -- 64 slots hold 51, 128 hold 102, and so
+// sizes are the exact boundaries at a load factor of 0.8 -- 32 slots hold 25, 64 hold 51, and so
 // on -- because a size in the middle of a range is satisfied by both answers.
 TEST_CASE("reserve_picks_the_smallest_array_that_holds_the_request") {
     using sized_map_t = ankerl::unordered_dense::map<uint64_t, uint64_t>;
 
-    for (auto n : {size_t{1}, size_t{51}, size_t{52}, size_t{102}, size_t{103}, size_t{204}, size_t{205}, size_t{1000}}) {
+    for (auto n : {size_t{9}, size_t{25}, size_t{26}, size_t{51}, size_t{52}, size_t{102}, size_t{103}, size_t{204}, size_t{205}, size_t{1000}}) {
         auto map = sized_map_t();
         map.reserve(n);
         auto const count = map.bucket_count();
@@ -277,7 +281,7 @@ TEST_CASE("reserve_picks_the_smallest_array_that_holds_the_request") {
         // enough for the request ...
         REQUIRE(static_cast<double>(count) * static_cast<double>(map.max_load_factor()) >= static_cast<double>(n));
         // ... and the next size down would not have been, unless we are already at the smallest
-        if (count > 64) {
+        if (count > 32) {
             REQUIRE(static_cast<double>(count / 2) * static_cast<double>(map.max_load_factor()) < static_cast<double>(n));
         }
 

@@ -15,14 +15,16 @@ TEST_CASE_MAP("max_load_factor", int, int) {
     REQUIRE(map_60.max_load_factor() == doctest::Approx(0.6));
     REQUIRE(map_90.max_load_factor() == doctest::Approx(0.9));
 
-    map_60[0];
-    map_90[0];
+    int i = 0;
+    for (; i < 9; ++i) { // enough for an index
+        map_60[i];
+        map_90[i];
+    }
     REQUIRE(map_60.bucket_count() == map_90.bucket_count());
 
     auto const old_bucket_count = map_60.bucket_count();
 
     // fill up maps until bucket_count increases
-    int i = 0;
     while (map_60.bucket_count() == old_bucket_count) {
         map_60[++i];
     }

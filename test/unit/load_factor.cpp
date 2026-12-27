@@ -9,9 +9,10 @@ TEST_CASE_MAP("load_factor", int, int) {
 
     for (int i = 0; i < 10000; ++i) {
         m.emplace(i, i);
-        REQUIRE(m.load_factor() > 0.0F);
+        REQUIRE((m.load_factor() > 0.0F) == (m.bucket_count() != 0)); // no index, no load
         REQUIRE(m.load_factor() <= 0.8F);
     }
+    REQUIRE(m.bucket_count() != 0);
 }
 
 // Nothing checked that a max_load_factor the caller sets is still the one the table grows by: making

@@ -155,8 +155,12 @@ TEST_CASE_MAP("an_empty_table_answers_without_probing", std::string, int) {
     REQUIRE_THROWS_AS(static_cast<void>(map.at(key, hash)), std::out_of_range);
 
     // Emptied by erasing rather than never filled: buckets exist, values do not.
-    map[key] = 1;
-    map.erase(key);
+    for (int i = 0; i < 100; ++i) {
+        map[long_key(std::to_string(i))] = i;
+    }
+    while (!map.empty()) {
+        map.erase(map.begin());
+    }
     REQUIRE(map.bucket_count() != 0);
     REQUIRE(map.find(key, hash) == map.end());
 }

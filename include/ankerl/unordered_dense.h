@@ -248,8 +248,8 @@ namespace detail {
 #    endif
 }
 
-#    if ANKERL_UNORDERED_DENSE_HAS_NEON
-// NEON's match mask is one bit per lane four bits apart, so it needs the whole word.
+// NEON's match mask is one bit per lane four bits apart, and the packed fingerprints of an unindexed
+// table are eight bytes, so both need the whole word.
 [[nodiscard]] inline auto countr_zero(std::uint64_t x) -> unsigned {
 #        if defined(_MSC_VER)
     unsigned long idx{};
@@ -259,7 +259,6 @@ namespace detail {
     return static_cast<unsigned>(__builtin_ctzll(x));
 #        endif
 }
-#    endif
 
 } // namespace detail
 
@@ -2201,13 +2200,20 @@ private:
     // mebibyte sits in the middle of that window with a doubling of margin either side. Issue #242.
     static constexpr std::size_t merge_min_index_bytes = std::size_t{1} << 20U;
 
-    static constexpr std::uint8_t initial_shifts = 64 - 2; // 2^(64-m_shifts) groups
+    static constexpr std::uint8_t initial_shifts = 64 - 1; // 2^(64-m_shifts) groups
     // A table without an array of its own reads the sentinel with hash >> m_shifts, and every path
     // that leaves a table without one sets m_shifts back to initial_shifts; so the sentinel has to
     // hold that many groups (#329).
     static_assert((std::size_t{1} << (64U - initial_shifts)) <= sentinel_groups,
                   "the sentinel index must cover the smallest array");
     static constexpr float default_max_load_factor = 0.8F;
+    // A table of up to this many values has no index, only its values. The smallest index would be
+    // 176 bytes, many times what one or two values take, and a program that keeps a table per object
+    // pays for it each time. What a lookup needs instead is the fingerprint of each value, and those
+    // are packed one byte each, in value order, into m_max_bucket_capacity: is_full() is its only
+    // reader, and it is not asked before there is an index. A table that got an index keeps it when
+    // it shrinks.
+    static constexpr std::size_t max_unindexed = sizeof(std::size_t);
 
     // Named, and covering both containers, so that the promise and the recovery that exists for
     // when the promise cannot be made are spelled the same way and cannot drift apart -- the same
@@ -2607,7 +2613,7 @@ private:
     // a copy of an invariant is silent when it drifts, because the result is a wrong answer and not
     // a crash.
     //
-    // `m_group_mask == 0` cannot fire while the smallest array is four groups; it is here because it
+    // `m_group_mask == 0` cannot fire while the smallest array is two groups; it is here because it
     // is what the loop tests at delta zero, so a mutation survivor on it is expected. The counter
     // beside it is not: turning that `== 0` into `== 1` makes a key that overflowed its home group
     // with exactly one same-class neighbour unfindable, and a steered test covers it.
@@ -2656,6 +2662,40 @@ private:
         return probe_after_home(key, word, counter, home, home_idx);
     }
 
+    // Whether the values are all there is, see max_unindexed. True for an empty table as well.
+    [[nodiscard]] auto is_unindexed() const noexcept -> bool {
+        return m_buckets.empty();
+    }
+
+    [[nodiscard]] static auto packed_fingerprint(std::uint64_t mh, std::size_t value_idx) -> std::size_t {
+        return static_cast<std::size_t>(fingerprint_word(mh) & 0xFFU) << (8U * value_idx);
+    }
+
+    // Looks the key up among the packed fingerprints: marks the bytes equal to the wanted one, without
+    // the false positives of the shorter zero byte trick. An unused byte is 0, which no fingerprint is.
+    template <typename K>
+    ANKERL_UNORDERED_DENSE_FORCEINLINE auto probe_unindexed(K const& key, std::uint64_t mh) const -> probe_result {
+        constexpr auto lows = UINT64_C(0x7F7F7F7F7F7F7F7F);
+        auto const x = std::uint64_t{m_max_bucket_capacity} ^ ((fingerprint_word(mh) & 0xFFU) * UINT64_C(0x0101010101010101));
+        auto matches = ~(((x & lows) + lows) | x | lows);
+        while (matches != 0) {
+            auto const value_idx = static_cast<value_idx_type>(detail::countr_zero(matches) / 8U);
+            if (m_equal(key, get_key(m_values[value_idx]))) {
+                return {0, value_idx, 0, true};
+            }
+            matches &= matches - 1;
+        }
+        return {0, 0, 0, false};
+    }
+
+    // Packs the fingerprints of values that arrived without them.
+    void describe_unindexed() {
+        m_max_bucket_capacity = 0;
+        for (std::size_t i = 0; i < m_values.size(); ++i) {
+            m_max_bucket_capacity |= packed_fingerprint(mixed_hash(get_key(m_values[static_cast<value_idx_type>(i)])), i);
+        }
+    }
+
     template <typename K>
     ANKERL_UNORDERED_DENSE_FORCEINLINE auto probe(K const& key, std::uint64_t mh) const -> probe_result {
         auto const word = fingerprint_word(mh);
@@ -2679,7 +2719,7 @@ private:
             }
             // The loop's two stopping conditions at delta 0: nothing of this class ever overflowed
             // past home, or there is nowhere else to look. The second is `delta == m_group_mask`
-            // with delta zero, and it cannot fire while the smallest array is four groups -- it is
+            // with delta zero, and it cannot fire while the smallest array is two groups -- it is
             // kept because it is what the loop tests, not because it is reachable, so a mutation
             // survivor on it is expected rather than a hole.
             return probe_after_home(key, word, counter, home, home_idx);
@@ -2931,6 +2971,9 @@ private:
             // Nothing to index, so stay in the state a default constructed table is in and let the
             // first insert allocate. Copying an empty table therefore allocates nothing either.
             m_shifts = initial_shifts;
+        } else if (other.is_unindexed()) {
+            m_shifts = initial_shifts;
+            m_max_bucket_capacity = other.m_max_bucket_capacity;
         } else {
             // One pass, not two. This used to grow the array with resize(), which value
             // initialises every bucket it adds, and then memcpy over all of it -- so every byte
@@ -3152,7 +3195,7 @@ private:
     static void check_index_shape(index_view index, std::size_t num_values) {
         auto const n = index.size();
         if (n == 0) {
-            if (num_values != 0) {
+            if (num_values > max_unindexed) {
                 on_error_bad_index();
             }
             return;
@@ -3211,7 +3254,7 @@ private:
     void allocate_buckets_if_none() {
         if (ANKERL_UNORDERED_DENSE_UNLIKELY(m_buckets.empty()))
             ANKERL_UNORDERED_DENSE_UNLIKELY_ATTR {
-                allocate_buckets_from_shift(m_shifts);
+                rebuild_index(m_shifts);
             }
     }
 
@@ -3220,6 +3263,9 @@ private:
         // Clearing the groups empties every slot and zeroes every counter; the value indices
         // beside them are never read for an empty slot.
         m_buckets.clear_metadata();
+        if (is_unindexed()) {
+            m_max_bucket_capacity = 0;
+        }
     }
 
     // Below one entry per this many groups, clear(clear_mode::sparse) takes each entry out of the
@@ -3480,6 +3526,16 @@ private:
         }
     }
 
+    // The last value has moved to value_idx, or is the one to go: its fingerprint follows it.
+    void drop_back_unindexed(value_idx_type value_idx) {
+        auto const last = m_values.size() - 1;
+        auto const back = (m_max_bucket_capacity >> (8U * last)) & 0xFFU;
+        m_max_bucket_capacity &= ~(std::size_t{0xFF} << (8U * value_idx));
+        m_max_bucket_capacity |= back << (8U * value_idx);
+        m_max_bucket_capacity &= ~(std::size_t{0xFF} << (8U * last));
+        m_values.pop_back();
+    }
+
     // Closes the hole that the erased value left in m_values, by moving the last value into it and repointing that
     // value's bucket. Runs after the erased value has been handed over, and has to run even when handing it over threw:
     // by that point the bucket is already gone, so leaving the value in place would mean size() counts an element that
@@ -3500,12 +3556,20 @@ private:
             }
 
             // update the value index of the moved entry
+            if (is_unindexed()) {
+                drop_back_unindexed(value_idx_to_remove);
+                return;
+            }
             auto const values_idx_back = static_cast<value_idx_type>(m_values.size() - 1);
             if constexpr (hash_is_nothrow()) {
                 repoint_value(mixed_hash(get_key(val)), values_idx_back, value_idx_to_remove);
             } else {
                 repoint_value(mh_back, values_idx_back, value_idx_to_remove);
             }
+        }
+        if (is_unindexed()) {
+            drop_back_unindexed(value_idx_to_remove);
+            return;
         }
         m_values.pop_back();
     }
@@ -3520,7 +3584,9 @@ private:
         ANKERL_UNORDERED_DENSE_PREFETCH(std::addressof(m_values.back()));
 
         auto const mh_back = hash_of_back(value_idx_to_remove);
-        erase_group_slot(at.group_idx, at.lane, mh);
+        if (!is_unindexed()) {
+            erase_group_slot(at.group_idx, at.lane, mh);
+        }
         auto&& erased_value = std::move(m_values[value_idx_to_remove]);
 
         // erase() hands the value to a callback that cannot throw, so the branch below is not even instantiated for it.
@@ -3542,7 +3608,7 @@ private:
     template <typename K, typename Op>
     auto do_erase_key(K&& key, Op handle_erased_value) -> std::size_t { // NOLINT(cppcoreguidelines-missing-std-forward)
         auto const mh = mixed_hash(key);
-        auto r = probe(key, mh);
+        auto r = is_unindexed() ? probe_unindexed(key, mh) : probe(key, mh);
         if (!r.found) {
             return 0;
         }
@@ -3644,6 +3710,12 @@ private:
     template <typename FwdIt>
     void do_insert_range(FwdIt first, FwdIt last) {
         if (first == last) {
+            return;
+        }
+        if (is_unindexed() && static_cast<std::size_t>(std::distance(first, last)) + size() <= max_unindexed) {
+            for (; first != last; ++first) {
+                insert(*first);
+            }
             return;
         }
         allocate_buckets_if_none();
@@ -3866,6 +3938,7 @@ private:
             return;
         }
         allocate_buckets_if_none();
+        source.allocate_buckets_if_none();
         auto& src_values = source.m_values;
         auto const n = src_values.size();
         // Three cursors rather than three indices, and it is the same reason fill_buckets_from_values
@@ -4041,6 +4114,39 @@ private:
     template <bool Piecewise, typename K, typename... Args>
     ANKERL_UNORDERED_DENSE_FORCEINLINE auto do_find_or_place_hashed(std::uint64_t mh, K&& key, Args&&... args)
         -> std::pair<iterator, bool> {
+        if (is_unindexed()) {
+            return find_or_place_unindexed<Piecewise>(mh, std::forward<K>(key), std::forward<Args>(args)...);
+        }
+        return do_find_or_place_indexed<Piecewise>(mh, std::forward<K>(key), std::forward<Args>(args)...);
+    }
+
+    // Insert into a table without an index. The value that no longer fits builds the index first.
+    template <bool Piecewise, typename K, typename... Args>
+    ANKERL_UNORDERED_DENSE_NOINLINE auto
+    find_or_place_unindexed(std::uint64_t mh, K&& key, Args&&... args) -> std::pair<iterator, bool> {
+        auto const r = probe_unindexed(key, mh);
+        if (r.found) {
+            return {begin() + static_cast<difference_type>(r.value_idx), false};
+        }
+        auto const n = m_values.size();
+        if (n >= max_unindexed) {
+            allocate_buckets_if_none();
+            return do_find_or_place_indexed<Piecewise>(mh, std::forward<K>(key), std::forward<Args>(args)...);
+        }
+        if constexpr (Piecewise) {
+            append_value(std::piecewise_construct,
+                         std::forward_as_tuple(std::forward<K>(key)),
+                         std::forward_as_tuple(std::forward<Args>(args)...));
+        } else {
+            append_value(std::forward<Args>(args)...);
+        }
+        m_max_bucket_capacity |= packed_fingerprint(mh, n);
+        return {begin() + static_cast<difference_type>(n), true};
+    }
+
+    template <bool Piecewise, typename K, typename... Args>
+    ANKERL_UNORDERED_DENSE_FORCEINLINE auto
+    do_find_or_place_indexed(std::uint64_t mh, K&& key, Args&&... args) -> std::pair<iterator, bool> {
         static_assert(!is_view_v, "map_view and set_view are read only");
         // Taken apart once for both halves: a probe that misses is followed by a placement starting
         // from the same group with the same fingerprint.
@@ -4138,6 +4244,18 @@ private:
         if (ANKERL_UNORDERED_DENSE_UNLIKELY(empty())) {
             return 0;
         }
+        if (is_unindexed()) {
+            auto hits = std::size_t{0};
+            for (; first != last; ++first) {
+                auto const r = probe_unindexed(*first, mixed_hash(*first));
+                if (r.found) {
+                    std::conditional_t<is_view_v, value_type const, value_type>& element = m_values[r.value_idx];
+                    f(element);
+                    ++hits;
+                }
+            }
+            return hits;
+        }
         constexpr auto bulk = pipeline_depth;
         auto const* groups = m_buckets.data();
         // The block pointer rather than the group number: a block is 88 bytes, so forming its
@@ -4203,7 +4321,7 @@ private:
     // Same lookup with the hashing already done.
     template <typename K>
     auto do_find_hashed(K const& key, std::uint64_t mh) -> iterator {
-        auto r = probe(key, mh);
+        auto r = is_unindexed() ? probe_unindexed(key, mh) : probe(key, mh);
         return r.found ? begin() + static_cast<difference_type>(r.value_idx) : end();
     }
 
@@ -4430,6 +4548,9 @@ public:
         load_index(index, values.size(), t);
         // Assigned rather than initialized, so that a rejected index leaves the caller's values alone.
         m_values = std::move(values); // NOLINT(cppcoreguidelines-prefer-member-initializer)
+        if (is_unindexed()) {
+            describe_unindexed();
+        }
     }
 
     // A read only table over a caller's values and index (#299): holds both as views, copies
@@ -4448,12 +4569,14 @@ public:
         if (values.size() != 0 && reinterpret_cast<std::uintptr_t>(values.data()) % alignof(value_type) != 0) {
             on_error_bad_index();
         }
-        if (t == trust::checked && !detail::check_index(index.data(), index.size(), values.size())) {
+        if (t == trust::checked && !index.empty() && !detail::check_index(index.data(), index.size(), values.size())) {
             on_error_bad_index();
         }
         if (!index.empty()) {
             m_buckets.assign(index.data(), index.size());
             describe_loaded_index(index.size());
+        } else {
+            describe_unindexed();
         }
     }
 
@@ -4473,6 +4596,9 @@ public:
             for (auto const& v : view) { // segmented_vector has no assign
                 m_values.emplace_back(v);
             }
+        }
+        if (is_unindexed()) {
+            describe_unindexed();
         }
     }
 
@@ -4852,7 +4978,9 @@ public:
 
     template <class... Args>
     auto do_emplace_value_first(Args&&... args) -> std::pair<iterator, bool> {
-        allocate_buckets_if_none();
+        if (size() >= max_unindexed) {
+            allocate_buckets_if_none();
+        }
 
         // we have to instantiate the value_type to be able to access the key.
         // 1. emplace_back the object so it is constructed. 2. If the key is already there, pop it later in the loop.
@@ -4861,11 +4989,11 @@ public:
         auto r = probe_result{};
         if constexpr (probe_is_nothrow()) {
             mh = mixed_hash(key);
-            r = probe(key, mh);
+            r = is_unindexed() ? probe_unindexed(key, mh) : probe(key, mh);
         } else {
             try {
                 mh = mixed_hash(key);
-                r = probe(key, mh);
+                r = is_unindexed() ? probe_unindexed(key, mh) : probe(key, mh);
             } catch (...) {
                 m_values.pop_back(); // no slot names it yet
                 throw;
@@ -4873,12 +5001,18 @@ public:
         }
         if (r.found) {
             m_values.pop_back(); // value was already there, so get rid of it
-            move_home(r.group_idx, r.lane, mh);
+            if (!is_unindexed()) {
+                move_home(r.group_idx, r.lane, mh);
+            }
             return {begin() + static_cast<difference_type>(r.value_idx), false};
         }
 
         // value is new, place it in the first free slot on its probe sequence
         auto value_idx = static_cast<value_idx_type>(m_values.size() - 1);
+        if (is_unindexed()) {
+            m_max_bucket_capacity |= packed_fingerprint(mh, value_idx);
+            return {begin() + static_cast<difference_type>(value_idx), true};
+        }
         if (ANKERL_UNORDERED_DENSE_UNLIKELY(is_full()))
             ANKERL_UNORDERED_DENSE_UNLIKELY_ATTR {
                 // increase_size just rehashes all the data we have in m_values
@@ -4947,6 +5081,7 @@ public:
     // efficient than removing the old key and inserting the new key because it avoids repositioning the last element.
     template <typename K>
     auto replace_key(iterator it, K&& new_key) -> std::pair<iterator, bool> {
+        allocate_buckets_if_none(); // rare enough not to have a second version without an index
         auto const new_key_hash = mixed_hash(new_key);
 
         // first, check if new_key already exists and return if so
@@ -5001,6 +5136,9 @@ public:
     [[nodiscard]] auto locate(iterator it) const -> located {
         auto const value_idx =
             static_cast<value_idx_type>(const_iterator(it) - cbegin()); // not every iterator has a mixed operator-
+        if (is_unindexed()) {
+            return {value_idx, 0, {0, 0}};
+        }
         auto const mh = mixed_hash(get_key(*it));
         return {value_idx, mh, slot_of_value(mh, value_idx)};
     }
@@ -5609,7 +5747,7 @@ public:
         // table would fill completely, and place_group() would then probe forever for an empty slot that does not
         // exist. Exactly 1 is fine, because is_full() is checked after the value is appended.
         m_max_load_factor = (std::min)(ml, 1.0F);
-        if (bucket_count() != max_bucket_count()) {
+        if (!is_unindexed() && bucket_count() != max_bucket_count()) {
             m_max_bucket_capacity = static_cast<value_idx_type>(static_cast<float>(bucket_count()) * max_load_factor());
         }
     }
@@ -5643,6 +5781,9 @@ public:
         if constexpr (has_reserve<value_container_type>) {
             // std::deque doesn't have reserve(). Make sure we only call when available
             m_values.reserve(capa);
+        }
+        if (is_unindexed() && (std::max)(capa, size()) <= max_unindexed) {
+            return;
         }
         auto shifts = calc_shifts_for_size((std::max)(capa, size()));
         if (0 == bucket_count() || shifts < m_shifts) {

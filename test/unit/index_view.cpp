@@ -343,8 +343,8 @@ TEST_CASE("index_view_rejects") {
         auto const empty_blocks = std::vector<map_t::index_block>(8);
         auto none = std::vector<map_t::value_type>();
         REQUIRE_THROWS_AS(map_t(std::move(none), {empty_blocks.data(), 6}, ud::trust::checked), std::invalid_argument);
-        REQUIRE_THROWS_AS(map_t(std::move(none), {empty_blocks.data(), 2}, ud::trust::checked), std::invalid_argument);
-        REQUIRE_THROWS_AS(view_t({nullptr, 0}, {empty_blocks.data(), 2}, ud::trust::unchecked), std::invalid_argument);
+        REQUIRE_THROWS_AS(map_t(std::move(none), {empty_blocks.data(), 1}, ud::trust::checked), std::invalid_argument);
+        REQUIRE_THROWS_AS(view_t({nullptr, 0}, {empty_blocks.data(), 1}, ud::trust::unchecked), std::invalid_argument);
         auto const ok = map_t(std::move(none), {empty_blocks.data(), 4}, ud::trust::checked);
         REQUIRE(ok.bucket_count() == 64);
         auto const ok8 = map_t(std::move(none), {empty_blocks.data(), 8}, ud::trust::checked);
@@ -413,7 +413,7 @@ TEST_CASE("index_view_rejects") {
         REQUIRE(unchecked.size() == vals.size());
         REQUIRE(!unchecked.verify(ud::verify_level::full));
         auto copy2 = vals;
-        REQUIRE_THROWS_AS(map_t(std::move(copy2), {good.data(), 2}, ud::trust::unchecked), std::invalid_argument);
+        REQUIRE_THROWS_AS(map_t(std::move(copy2), {good.data(), 1}, ud::trust::unchecked), std::invalid_argument);
         auto copy3 = vals;
         auto const fine = map_t(std::move(copy3), {good.data(), good.size()}, ud::trust::unchecked);
         REQUIRE(fine.verify(ud::verify_level::full));
