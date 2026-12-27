@@ -30,6 +30,7 @@
 #define ANKERL_STL_H
 
 #include <array>            // for array
+#include <cassert>          // for assert
 #include <cstdint>          // for uint64_t, uint32_t, std::uint8_t, UINT64_C
 #include <cstring>          // for size_t, memcpy, memset
 #include <functional>       // for equal_to, hash

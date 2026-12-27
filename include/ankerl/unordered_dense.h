@@ -4033,8 +4033,15 @@ private:
     // register prologue (#305, #321).
     template <bool Piecewise, typename K, typename... Args>
     ANKERL_UNORDERED_DENSE_FORCEINLINE auto do_find_or_place(K&& key, Args&&... args) -> std::pair<iterator, bool> {
-        static_assert(!is_view_v, "map_view and set_view are read only");
         auto const mh = mixed_hash(key);
+        return do_find_or_place_hashed<Piecewise>(mh, std::forward<K>(key), std::forward<Args>(args)...);
+    }
+
+    // The same with the hashing already done.
+    template <bool Piecewise, typename K, typename... Args>
+    ANKERL_UNORDERED_DENSE_FORCEINLINE auto do_find_or_place_hashed(std::uint64_t mh, K&& key, Args&&... args)
+        -> std::pair<iterator, bool> {
+        static_assert(!is_view_v, "map_view and set_view are read only");
         // Taken apart once for both halves: a probe that misses is followed by a placement starting
         // from the same group with the same fingerprint.
         auto const word = fingerprint_word(mh);
@@ -5302,6 +5309,36 @@ public:
     template <class K, class H = Hash, class KE = KeyEqual, std::enable_if_t<is_transparent_v<H, KE>, bool> = true>
     [[nodiscard]] auto hash_for(K const& key) const -> precomputed_hash {
         return {mixed_hash(key)};
+    }
+
+    // Inserts with the hashing already done, as hash_for() produced it.
+    //
+    // This is sharper than the lookup overloads and the reason upstream stops at those. A lookup
+    // handed the hash of a different key merely misses. An insertion handed one files the element
+    // under a probe chain it is not on, which loses it and lets a second copy of the same key in
+    // beside it -- and nothing reports it. The assert below catches that in a debug build; a
+    // release build trusts the caller. Use it only where the hash and the key are visibly produced
+    // together, and let everything else call the plain try_emplace.
+    //
+    // The hash survives the table growing, being what mixed_hash() returns rather than a group
+    // index; it does not survive the key changing.
+    template <typename K,
+              typename... Args,
+              typename Q = T,
+              std::enable_if_t<is_map_v<Q> && is_neither_convertible_v<K&&, iterator, const_iterator>, bool> = true>
+    auto try_emplace_hashed(precomputed_hash ph, K&& key, Args&&... args) -> std::pair<iterator, bool> {
+        assert(ph.m_mixed_hash == mixed_hash(key) && "try_emplace_hashed got a hash that is not this key's");
+        return do_find_or_place_hashed<true>(ph.m_mixed_hash, std::forward<K>(key), std::forward<Args>(args)...);
+    }
+
+    // Starts the memory fetch for the group a probe for this hash touches first, and returns without
+    // waiting for it. Code that knows the keys it is about to use can issue it some iterations ahead
+    // and let the miss overlap with the work in between.
+    //
+    // It is a hint and nothing else: it changes nothing, and prefetching into a table that is then
+    // modified is harmless, since the operation that follows probes as it would have.
+    void prefetch(precomputed_hash ph) const {
+        prefetch_block(m_buckets.data(), std::size_t{group_idx_from_hash(ph.m_mixed_hash)});
     }
 
     // Looks up a range of keys, calls f on each one that is there, and returns how many that was.
