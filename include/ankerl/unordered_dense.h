@@ -5479,6 +5479,19 @@ public:
         prefetch_block(m_buckets.data(), std::size_t{group_idx_from_hash(ph.m_mixed_hash)});
     }
 
+    // The second half of prefetch(): starts the fetch of the value this hash probably finds. It reads
+    // the group, so call it once prefetch() has had time to bring that in, and before the operation
+    // itself. An upsert that mostly hits waits on two misses in a row, the group and then the value,
+    // and this overlaps the second one too. Nothing is fetched for a key whose fingerprint is not in
+    // its home group, and a fetch for another key with the same fingerprint is only wasted.
+    void prefetch_value(precomputed_hash ph) const {
+        auto const& home = m_buckets.data()[group_idx_from_hash(ph.m_mixed_hash)];
+        auto const lanes = match_fingerprint(home, fingerprint_word(ph.m_mixed_hash));
+        if (lanes != 0) {
+            ANKERL_UNORDERED_DENSE_PREFETCH(std::addressof(m_values[home.m_index[first_lane(lanes)]]));
+        }
+    }
+
     // Looks up a range of keys, calls f on each one that is there, and returns how many that was.
     //
     // A batch is worth having because a lookup here is two dependent memory accesses -- the group's
