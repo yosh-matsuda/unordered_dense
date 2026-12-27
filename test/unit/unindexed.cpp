@@ -4,7 +4,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <forward_list>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -15,7 +17,7 @@
 
 namespace {
 
-constexpr auto max_unindexed = sizeof(std::size_t);
+constexpr auto max_unindexed = std::size_t{8};
 
 template <typename Map, typename Ref>
 void require_same(Map const& map, Ref const& ref, std::uint64_t num_keys) {
@@ -155,4 +157,68 @@ TEST_CASE("unindexed_visit_replace_key_and_view") {
     auto values = source.values();
     auto const loaded = int_map_t(std::move(values), source.index(), ankerl::unordered_dense::trust::checked);
     REQUIRE(loaded == source);
+}
+
+TEST_CASE_MAP("leaving_the_unindexed_state_respects_max_load_factor", std::uint64_t, std::uint64_t) {
+    for (auto const ml : {0.1F, 0.2F}) {
+        auto map = map_t();
+        map.max_load_factor(ml);
+        for (std::uint64_t i = 0; i < max_unindexed; ++i) {
+            map[i] = i;
+        }
+        auto replaced = map;
+        REQUIRE(replaced.replace_key(replaced.begin(), 100).second);
+        REQUIRE(replaced.load_factor() <= ml);
+        map[max_unindexed] = max_unindexed;
+        REQUIRE(map.load_factor() <= ml);
+        for (std::uint64_t i = 0; i <= max_unindexed; ++i) {
+            REQUIRE(map.contains(i));
+        }
+    }
+}
+
+namespace {
+
+struct armed_hash {
+    using is_avalanching = void;
+    static inline bool armed = false; // NOLINT(cppcoreguidelines-avoid-non-const-global-variables)
+    auto operator()(std::uint64_t x) const -> std::uint64_t {
+        if (armed) {
+            throw std::runtime_error("hash");
+        }
+        return ankerl::unordered_dense::hash<std::uint64_t>{}(x);
+    }
+};
+
+} // namespace
+
+TEST_CASE("view_of_an_unindexed_table_calls_no_hash") {
+    using map_t = ankerl::unordered_dense::map<std::uint64_t, int, armed_hash>;
+    auto map = map_t{{1, 10}, {2, 20}};
+    armed_hash::armed = true;
+    auto const view = map.view();
+    auto const owned = map_t(view);
+    armed_hash::armed = false;
+    REQUIRE(view.at(2) == 20);
+    REQUIRE(owned == map);
+}
+
+TEST_CASE("an_unindexed_view_rejects_values_that_are_not_there") {
+    using view_t = ankerl::unordered_dense::map_view<std::uint64_t, std::uint64_t>;
+    REQUIRE_THROWS_AS(view_t({nullptr, 1}, {}, ankerl::unordered_dense::trust::checked), std::invalid_argument);
+}
+
+TEST_CASE("a_range_insert_looks_at_no_more_than_fits") {
+    auto const few = std::forward_list<std::pair<std::uint64_t, int>>{{1, 1}, {2, 2}, {1, 3}};
+    auto map = ankerl::unordered_dense::map<std::uint64_t, int>();
+    map.insert(few.begin(), few.end());
+    REQUIRE(map.size() == 2);
+    REQUIRE(map.bucket_count() == 0);
+    auto many = std::forward_list<std::pair<std::uint64_t, int>>();
+    for (int i = 0; i < 100; ++i) {
+        many.emplace_front(static_cast<std::uint64_t>(i), i);
+    }
+    map.insert(many.begin(), many.end());
+    REQUIRE(map.size() == 100);
+    REQUIRE(map.at(1) == 1);
 }

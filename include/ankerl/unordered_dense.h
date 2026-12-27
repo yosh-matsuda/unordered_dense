@@ -140,6 +140,7 @@
 #        define ANKERL_UNORDERED_DENSE_STD_MODULE 0
 #    endif
 
+#    include <cassert> // for assert, a macro, which no module exports
 #    if !ANKERL_UNORDERED_DENSE_STD_MODULE
 #        include "stl.h"
 #    endif
@@ -251,13 +252,16 @@ namespace detail {
 // NEON's match mask is one bit per lane four bits apart, and the packed fingerprints of an unindexed
 // table are eight bytes, so both need the whole word.
 [[nodiscard]] inline auto countr_zero(std::uint64_t x) -> unsigned {
-#        if defined(_MSC_VER)
+#    if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_ARM64))
     unsigned long idx{};
     _BitScanForward64(&idx, x);
     return static_cast<unsigned>(idx);
-#        else
+#    elif defined(_MSC_VER)
+    auto const low = static_cast<std::uint32_t>(x);
+    return low != 0 ? countr_zero(low) : 32U + countr_zero(static_cast<std::uint32_t>(x >> 32U));
+#    else
     return static_cast<unsigned>(__builtin_ctzll(x));
-#        endif
+#    endif
 }
 
 } // namespace detail
@@ -2213,7 +2217,7 @@ private:
     // are packed one byte each, in value order, into m_max_bucket_capacity: is_full() is its only
     // reader, and it is not asked before there is an index. A table that got an index keeps it when
     // it shrinks.
-    static constexpr std::size_t max_unindexed = sizeof(std::size_t);
+    static constexpr std::size_t max_unindexed = sizeof(std::uint64_t);
 
     // Named, and covering both containers, so that the promise and the recovery that exists for
     // when the promise cannot be made are spelled the same way and cannot drift apart -- the same
@@ -2312,8 +2316,8 @@ private:
 
     value_container_type m_values{}; // Contains all the key-value pairs in one densely stored container. No holes.
     bucket_container_type m_buckets;
-    std::size_t m_max_bucket_capacity = 0;
-    value_idx_type m_group_mask = 0; // groups - 1; works because the number of groups is a power of two
+    std::uint64_t m_max_bucket_capacity = 0; // the packed fingerprints without an index, see max_unindexed
+    value_idx_type m_group_mask = 0;         // groups - 1; works because the number of groups is a power of two
     float m_max_load_factor = default_max_load_factor;
     Hash m_hash{};
     KeyEqual m_equal{};
@@ -2667,8 +2671,8 @@ private:
         return m_buckets.empty();
     }
 
-    [[nodiscard]] static auto packed_fingerprint(std::uint64_t mh, std::size_t value_idx) -> std::size_t {
-        return static_cast<std::size_t>(fingerprint_word(mh) & 0xFFU) << (8U * value_idx);
+    [[nodiscard]] static auto packed_fingerprint(std::uint64_t mh, std::size_t value_idx) -> std::uint64_t {
+        return static_cast<std::uint64_t>(fingerprint_word(mh) & 0xFFU) << (8U * value_idx);
     }
 
     // Looks the key up among the packed fingerprints: marks the bytes equal to the wanted one, without
@@ -2676,7 +2680,7 @@ private:
     template <typename K>
     ANKERL_UNORDERED_DENSE_FORCEINLINE auto probe_unindexed(K const& key, std::uint64_t mh) const -> probe_result {
         constexpr auto lows = UINT64_C(0x7F7F7F7F7F7F7F7F);
-        auto const x = std::uint64_t{m_max_bucket_capacity} ^ ((fingerprint_word(mh) & 0xFFU) * UINT64_C(0x0101010101010101));
+        auto const x = m_max_bucket_capacity ^ ((fingerprint_word(mh) & 0xFFU) * UINT64_C(0x0101010101010101));
         auto matches = ~(((x & lows) + lows) | x | lows);
         while (matches != 0) {
             auto const value_idx = static_cast<value_idx_type>(detail::countr_zero(matches) / 8U);
@@ -2686,6 +2690,18 @@ private:
             matches &= matches - 1;
         }
         return {0, 0, 0, false};
+    }
+
+    // Whether the range fits without an index even if all of it is new. Looks at no more of the range
+    // than that takes, because a step of a list iterator is a cache miss.
+    template <typename FwdIt>
+    [[nodiscard]] auto fits_unindexed(FwdIt first, FwdIt last) const -> bool {
+        for (auto room = max_unindexed - size(); first != last; ++first, --room) {
+            if (room == 0) {
+                return false;
+            }
+        }
+        return true;
     }
 
     // Packs the fingerprints of values that arrived without them.
@@ -3254,7 +3270,7 @@ private:
     void allocate_buckets_if_none() {
         if (ANKERL_UNORDERED_DENSE_UNLIKELY(m_buckets.empty()))
             ANKERL_UNORDERED_DENSE_UNLIKELY_ATTR {
-                rebuild_index(m_shifts);
+                rebuild_index(calc_shifts_for_size(size()));
             }
     }
 
@@ -3530,9 +3546,9 @@ private:
     void drop_back_unindexed(value_idx_type value_idx) {
         auto const last = m_values.size() - 1;
         auto const back = (m_max_bucket_capacity >> (8U * last)) & 0xFFU;
-        m_max_bucket_capacity &= ~(std::size_t{0xFF} << (8U * value_idx));
+        m_max_bucket_capacity &= ~(std::uint64_t{0xFF} << (8U * value_idx));
         m_max_bucket_capacity |= back << (8U * value_idx);
-        m_max_bucket_capacity &= ~(std::size_t{0xFF} << (8U * last));
+        m_max_bucket_capacity &= ~(std::uint64_t{0xFF} << (8U * last));
         m_values.pop_back();
     }
 
@@ -3712,7 +3728,7 @@ private:
         if (first == last) {
             return;
         }
-        if (is_unindexed() && static_cast<std::size_t>(std::distance(first, last)) + size() <= max_unindexed) {
+        if (is_unindexed() && fits_unindexed(first, last)) {
             for (; first != last; ++first) {
                 insert(*first);
             }
@@ -4122,8 +4138,8 @@ private:
 
     // Insert into a table without an index. The value that no longer fits builds the index first.
     template <bool Piecewise, typename K, typename... Args>
-    ANKERL_UNORDERED_DENSE_NOINLINE auto
-    find_or_place_unindexed(std::uint64_t mh, K&& key, Args&&... args) -> std::pair<iterator, bool> {
+    ANKERL_UNORDERED_DENSE_NOINLINE auto find_or_place_unindexed(std::uint64_t mh, K&& key, Args&&... args)
+        -> std::pair<iterator, bool> {
         auto const r = probe_unindexed(key, mh);
         if (r.found) {
             return {begin() + static_cast<difference_type>(r.value_idx), false};
@@ -4145,8 +4161,8 @@ private:
     }
 
     template <bool Piecewise, typename K, typename... Args>
-    ANKERL_UNORDERED_DENSE_FORCEINLINE auto
-    do_find_or_place_indexed(std::uint64_t mh, K&& key, Args&&... args) -> std::pair<iterator, bool> {
+    ANKERL_UNORDERED_DENSE_FORCEINLINE auto do_find_or_place_indexed(std::uint64_t mh, K&& key, Args&&... args)
+        -> std::pair<iterator, bool> {
         static_assert(!is_view_v, "map_view and set_view are read only");
         // Taken apart once for both halves: a probe that misses is followed by a placement starting
         // from the same group with the same fingerprint.
@@ -4188,11 +4204,7 @@ private:
     ANKERL_UNORDERED_DENSE_NOINLINE auto
     find_or_place_miss(std::uint64_t mh, std::uint32_t word, value_idx_type home_idx, K&& key, Args&&... args)
         -> std::pair<iterator, bool> {
-        // Allocates before anything is written, which keeps the sentinel (#329) unwritten, and places
-        // the first element directly rather than growing into it, which would hash it a second time.
-        // The home group of an empty table holds nothing, and m_shifts does not change when the
-        // first bucket array is allocated, so home_idx stays right across this.
-        allocate_buckets_if_none();
+        // There is an index: a table without one never gets here, see find_or_place_unindexed.
         auto const counter = word & 7U;
         if (ANKERL_UNORDERED_DENSE_LIKELY(m_buckets.data()[home_idx].m_overflows[counter] == 0)) {
             return place_new<Piecewise>(word, counter, home_idx, std::forward<K>(key), std::forward<Args>(args)...);
@@ -4566,7 +4578,8 @@ public:
         , m_equal(equal) {
         check_index_shape(index, values.size());
         // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
-        if (values.size() != 0 && reinterpret_cast<std::uintptr_t>(values.data()) % alignof(value_type) != 0) {
+        if (values.size() != 0 &&
+            (values.data() == nullptr || reinterpret_cast<std::uintptr_t>(values.data()) % alignof(value_type) != 0)) {
             on_error_bad_index();
         }
         if (t == trust::checked && !index.empty() && !detail::check_index(index.data(), index.size(), values.size())) {
@@ -4580,6 +4593,17 @@ public:
         }
     }
 
+private:
+    // view() of a table without an index: takes the fingerprints as they are, since view() is noexcept
+    // and a hash may throw.
+    template <bool V = is_view_v, std::enable_if_t<V, bool> = true>
+    table(value_container_type values, std::uint64_t packed_fingerprints, Hash const& hash, KeyEqual const& equal)
+        : m_values(values)
+        , m_max_bucket_capacity(packed_fingerprints)
+        , m_hash(hash)
+        , m_equal(equal) {}
+
+public:
     // The other direction: an owning table from a view, copying both arrays, no hashing. Checks the
     // index like the owning constructor above, whatever trust the view was built with, so that an
     // unchecked view cannot turn into an owning table whose placement walks were never made safe.
@@ -4598,7 +4622,7 @@ public:
             }
         }
         if (is_unindexed()) {
-            describe_unindexed();
+            m_max_bucket_capacity = view.m_max_bucket_capacity;
         }
     }
 
@@ -5708,8 +5732,11 @@ public:
     // array: a segmented_vector has none.
     template <bool V = !is_view_v && has_contiguous_values_v, std::enable_if_t<V, bool> = true>
     [[nodiscard]] auto view() const noexcept -> view_type {
-        return view_type(
-            detail::view_container<value_type>(m_values.data(), m_values.size()), index(), trust::unchecked, m_hash, m_equal);
+        auto const values = detail::view_container<value_type>(m_values.data(), m_values.size());
+        if (is_unindexed()) {
+            return view_type(values, m_max_bucket_capacity, m_hash, m_equal);
+        }
+        return view_type(values, index(), trust::unchecked, m_hash, m_equal);
     }
 
     // nonstandard API (#299): whether the index agrees with the hasher, through the map's own
